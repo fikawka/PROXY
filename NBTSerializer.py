@@ -42,4 +42,3 @@ def serialize_tag_string(name:str, value, inside_tag_list:bool=False):
 
     )
     return data
-

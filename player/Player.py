@@ -7,24 +7,11 @@ from random import Random
 from player.GameLogic import GameLogic
 from player.JoinModule import JoinModule
 from player.JoinModuleServerDataDownloader import JoinModuleServerDataDownloader
-from player.JoinModuleServerDataSender import JoinModuleServerDataSender
 from player.PlayerDataReceiverLoop import PlayerDataReceiverLoop
 from player.PlayerDataSenderLoop import PlayerDataSenderLoop
 from player.PlayerPacketHandler import PlayerPacketHandler
-from server_packets.ChatMessagePacket import ChatMessagePacket
-from server_packets.DisconnectClientPacket import DisconnectClientPacket
-from server_packets.JoinGamePacket import JoinGamePacket
-from server_packets.KeepAlivePacket import KeepAlivePacket
-from server_packets.LoginDisconnectPacket import LoginDisconnectPacket
-from server_packets.LoginSuccessPacket import LoginSuccessPacket
 from Packet import Packet
-from server_packets.PingPacket import PingPacket
-from server_packets.PlayerAbilitiesPacket import PlayerAbilitiesPacket
 from independent_modules import PlayerList
-from server_packets.PlayerListHeaderAndFooterPacket import PlayerListHeaderAndFooterPacket
-from server_packets.PositionAndLookPacket import PositionAndLookPacket
-from server_packets.SetCompressionPlayPacket import SetCompressionPlayPacket
-from server_packets.SpawnPositionPacket import SpawnPositionPacket
 from independent_modules.ThreadManager import ThreadManager
 
 
@@ -38,14 +25,15 @@ class Player:
         self.external_socket = None
         self.adress = adress
         self.isconnected = True
-        self.receiver_thread = threading.Thread(target=self.start_connection)
+        self.added_to_playerlist = False
+        self._disconnect_lock = threading.Lock()
+        self.receiver_thread = threading.Thread(target=self.player_data_receiver_loop.receiver_loop)
         self.receiver_thread.daemon = True
         self.sender_thread = threading.Thread(target=self.player_data_sender_loop.tick_loop)
         self.sender_thread.daemon = True
         self.packet_queue = Queue()
         self.buffer = bytearray()
         self.external_buffer = bytearray()
-        ThreadManager.addThread(self.receiver_thread)
         self.tick_counter = 0
         self.name = None
         self.connected_to_external = False
@@ -56,10 +44,12 @@ class Player:
         self.do_wyslania_queue = Queue()
         self.external_compression = -1
         self.joiner = JoinModule(self)
-        self.player_state = PlayerState.CONNECTED_TO_PROXY_LOBBY
-        self.join_module_data_downloader = JoinModuleServerDataDownloader()
         self.player_states = PlayerState
+        self.player_state = PlayerState.HANDSHAKE
+        self.join_module_data_downloader = JoinModuleServerDataDownloader()
         self.bungee = False
+
+        self.start_connection()
 
 
 
@@ -81,88 +71,51 @@ class Player:
         watek.start()
 
 
-    def start_connection(self): # connect
-        try: # tutaj bedzie handshake
-            packet_length = Packet.read_varint(self.client_socket)
-            packet_id = Packet.read_varint(self.client_socket)
-            print(packet_id)
-            if packet_id == 0: # handshake received
-                protocol_version = Packet.read_varint(self.client_socket)
-                addr_len = Packet.read_varint(self.client_socket)
-                server_address = self.client_socket.recv(addr_len).decode("utf-8")
-                server_port = int.from_bytes(self.client_socket.recv(2), "big")
-                next_state = Packet.read_varint(self.client_socket)
-                if next_state == 1:
-                    packet_length = Packet.read_varint(self.client_socket)
-                    packet_id = Packet.read_varint(self.client_socket)
-                    #print(f"Odebrano kolejny pakiet, dlugosc: {packet_length} i ID {packet_id}")
-                    ping = PingPacket("config/motd.json")
-                    self.client_socket.sendall(ping.encode())
-                    self.disconnect_login()
-                elif next_state == 2:
-                    # obsluga loginstart pakietu
-                    packet_length = Packet.read_varint(self.client_socket)
-                    packet_id = Packet.read_varint(self.client_socket)
-                    user_length = Packet.read_varint(self.client_socket)
-                    self.name = self.client_socket.recv(user_length).decode("utf-8")
-
-                    print(F"Packet Received: ID: {packet_id}, length: {packet_length}, username: {self.name} ")
-                    import independent_modules.PlayerList
-                    if self.name in PlayerList.nameList:
-                        from independent_modules import Console
-                        Console.sendConsoleMessage(f"Player {self.name} tried to connect however he is already connected")
-                        self.easySendPacket(LoginDisconnectPacket("You are already connected to this server!"))
-                        #time.sleep(0.001)
-                        self.disconnect_login()
-
-                    else:
-                        if packet_id == 0:
-                            self.client_socket.sendall(LoginSuccessPacket(self.name).encode())
-                            self.client_socket.sendall(
-                                JoinGamePacket(entity_id=1, gamemode=0, dimension=0, difficulty=0, max_players=100,
-                                            level_type="flat").encode())
-                            self.client_socket.sendall(SpawnPositionPacket(0,64,0).encode())
-                            self.client_socket.sendall(PlayerAbilitiesPacket(flags=0, flying_speed=0.05, fov_modifier=0.1).encode())
-                            self.client_socket.sendall(PositionAndLookPacket(x=0, y=64, z=0, yaw=0, pitch=0, flags=0).encode())
-                            self.playerlist.addPlayer(self)
-                            ThreadManager.addThread(self.sender_thread)
-                            self.client_socket.sendall(
-                            ChatMessagePacket(sender="", message="Witamy na proxy!", bold="true").encode())
-                            self.client_socket.sendall(
-                                ChatMessagePacket(sender="", message="Aby zobaczyc dostepne komendy wpisz ,help", bold="true").encode())
-                            self.sendPacket(PlayerListHeaderAndFooterPacket(header="Witamy na proxy", footer="", color="green"))
-                            self.player_data_receiver_loop.receiver_loop()
-
-        except Exception as e:
-            print("No wyjebalo bład")
-            print(e)
-            self.disconnect()
-
-
-
-       # finally:
-            #self.client_socket.close()
-
-
+    def start_connection(self):
+        """Start receiver and sender loops immediately; handshake and login run inside the loop."""
+        ThreadManager.addThread(self.receiver_thread)
+        ThreadManager.addThread(self.sender_thread)
 
     def disconnect(self):
-        self.isconnected = False
-        self.client_socket.close()
-        self.playerlist.removePlayer(self.name)
+        with self._disconnect_lock:
+            if not self.isconnected:
+                return
+            self.isconnected = False
+            self.player_state = PlayerState.DISCONNECTED
+        try:
+            self.client_socket.close()
+        except OSError:
+            pass
+        if self.added_to_playerlist and self.name is not None:
+            self.playerlist.removePlayer(self.name)
+            self.added_to_playerlist = False
         ThreadManager.disconnectPlayerThread(self.sender_thread)
         ThreadManager.disconnectPlayerThread(self.receiver_thread)
 
     def disconnect_login(self):
-        self.isconnected = False
-        self.client_socket.close()
+        with self._disconnect_lock:
+            if not self.isconnected:
+                return
+            self.isconnected = False
+            self.player_state = PlayerState.DISCONNECTED
+        try:
+            self.client_socket.close()
+        except OSError:
+            pass
         ThreadManager.disconnectPlayerThread(self.sender_thread)
         ThreadManager.disconnectPlayerThread(self.receiver_thread)
-    def easySendPacket(self, packet: Packet): # Wysyła pakiet odrazu, omija kolejke oraz TPS
+
+    def easySendBytes(self, data: bytes):
+        if not self.isconnected:
+            return
         try:
-            self.client_socket.sendall(packet.encode())
-        except ConnectionAbortedError or ConnectionResetError as e:
+            self.client_socket.sendall(data)
+        except (ConnectionAbortedError, ConnectionResetError, OSError) as e:
             print(e)
             self.disconnect()
+
+    def easySendPacket(self, packet: Packet): # Wysyła pakiet odrazu, omija kolejke oraz TPS
+        self.easySendBytes(packet.encode())
     def setisConnected(self, is_connected: bool):
         self.isconnected = is_connected
     def sendPacket(self, packet: Packet):
@@ -193,8 +146,11 @@ class Player:
         return result, num_read
 class PlayerState(Enum):
     DISCONNECTED = 0
-    CONNECTED_TO_PROXY_LOBBY = 1
-    CONNECTED_TO_EXTERNAL_SERVER = 2
+    HANDSHAKE = 1
+    STATUS = 2
+    LOGIN = 3
+    CONNECTED_TO_PROXY_LOBBY = 4
+    CONNECTED_TO_EXTERNAL_SERVER = 5
 
 
 
